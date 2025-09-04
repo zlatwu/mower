@@ -1,0 +1,359 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+svg_path_controller_prod.py
+---------------------------
+Production version for controlling a lawn mower using SVG paths.
+Uses matplotlib visualization instead of ROS for path display.
+
+Parameters:
+  svg_file            Path to the SVG file             Default: 'N.svg'
+  scale_factor        Scale factor for the path        Default: 1.0
+  linear_speed        Linear speed (m/s)               Default: 0.2
+  angular_speed       Angular speed (rad/s)            Default: 0.5
+  path_tolerance      Position tolerance (m)           Default: 0.1
+  angle_tolerance     Angular tolerance (rad)          Default: 0.1
+  samples_per_segment Points sampled per SVG segment   Default: 20
+  lookahead_distance  Lookahead distance (m)           Default: 0.3
+"""
+
+import math
+import sys
+import time
+import matplotlib.pyplot as plt
+from svgpathtools import svg2paths
+
+
+class LawnMowerState:
+    """Tracks the current state of the lawn mower."""
+
+    def __init__(self):
+        self.position = (0.0, 0.0)  # (x, y) in meters
+        self.orientation = 0.0  # theta in radians
+        self.linear_speed = 0.0  # m/s
+        self.angular_speed = 0.0  # rad/s
+        self.goal_reached = False
+
+
+class SVGMap:
+    """Stores the processed SVG data."""
+
+    def __init__(self, svg_file):
+        self.svg_file = svg_file
+        self.paths = []
+        self.coordinates = []
+        self.scaled_coordinates = []
+        self.scale_factor = 1.0
+
+    def load_svg(self, samples_per_segment=20):
+        """Load and process the SVG file, sampling points along curves."""
+        paths, attributes = svg2paths(self.svg_file)
+        self.paths = paths
+        self.coordinates = []
+
+        for path in paths:
+            path_coords = []
+            for seg in path:
+                # sample intermediate points along each segment
+                for i in range(samples_per_segment + 1):
+                    t = i / samples_per_segment
+                    pt = seg.point(t)
+                    path_coords.append((pt.real, pt.imag))
+
+            # Remove duplicates while preserving order
+            unique_coords = []
+            for coord in path_coords:
+                if coord not in unique_coords:
+                    unique_coords.append(coord)
+
+            self.coordinates.append(unique_coords)
+
+        print(f"Loaded {len(self.coordinates)} paths from {self.svg_file}")
+        return self.coordinates
+
+    def scale_path(self, scale_factor):
+        """Scale the path coordinates."""
+        self.scale_factor = scale_factor
+        self.scaled_coordinates = []
+
+        for path in self.coordinates:
+            scaled_path = [(x * scale_factor, y * scale_factor) for x, y in path]
+            self.scaled_coordinates.append(scaled_path)
+
+        print(f"Scaled paths by factor {scale_factor}")
+        return self.scaled_coordinates
+
+
+class PathPlanner:
+    """Plans the path for the lawn mower."""
+
+    def __init__(self, svg_map):
+        self.svg_map = svg_map
+        self.planned_path = []
+
+    def plan_path(self):
+        """Create a sequential path from all SVG paths."""
+        for path in self.svg_map.scaled_coordinates:
+            self.planned_path.extend(path)
+
+        # Remove duplicates at junctions
+        unique_path = []
+        for point in self.planned_path:
+            if (
+                not unique_path
+                or abs(point[0] - unique_path[-1][0]) > 0.001
+                or abs(point[1] - unique_path[-1][1]) > 0.001
+            ):
+                unique_path.append(point)
+
+        self.planned_path = unique_path
+        print(f"Planned path with {len(self.planned_path)} points")
+        return self.planned_path
+
+
+class PathController:
+    """Controls the lawn mower to follow the planned path with visualization."""
+
+    def __init__(
+        self,
+        path,
+        linear_speed,
+        angular_speed,
+        path_tolerance,
+        angle_tolerance,
+        lookahead_distance=0.3,
+    ):
+        self.path = path
+        self.linear_speed = linear_speed
+        self.angular_speed = angular_speed
+        self.path_tolerance = path_tolerance
+        self.angle_tolerance = angle_tolerance
+        self.lookahead_distance = lookahead_distance
+        self.state = LawnMowerState()
+
+        if self.path:
+            self.state.position = self.path[0]
+            print(f"Starting position set to: {self.state.position}")
+
+            # Align orientation with first lookahead point
+            first_target = self.get_target_point()
+            if first_target:
+                dx = first_target[0] - self.state.position[0]
+                dy = first_target[1] - self.state.position[1]
+                self.state.orientation = math.atan2(dy, dx)
+                print(
+                    f"Initial orientation set toward first target: {self.state.orientation:.2f} rad"
+                )
+
+        # Visualization setup
+        self.fig, self.ax = plt.subplots(figsize=(12, 8))
+        self.trajectory = []
+        self.setup_plot()
+
+    def setup_plot(self):
+        """Setup the matplotlib plot."""
+        if self.path:
+            path_x = [point[0] for point in self.path]
+            path_y = [point[1] for point in self.path]
+            self.ax.plot(
+                path_x, path_y, "b-", linewidth=2, label="Planned Path", alpha=0.7
+            )
+            self.ax.plot(path_x, path_y, "bo", markersize=4, alpha=0.5)
+
+        self.ax.set_title("Lawn Mower Path Following Simulation")
+        self.ax.set_xlabel("X (meters)")
+        self.ax.set_ylabel("Y (meters)")
+        self.ax.grid(True, alpha=0.3)
+        self.ax.legend()
+        self.ax.set_aspect("equal")
+
+        (self.trajectory_line,) = self.ax.plot(
+            [], [], "r-", linewidth=2, label="Actual Trajectory"
+        )
+        (self.current_pos_marker,) = self.ax.plot(
+            [], [], "ro", markersize=8, label="Current Position"
+        )
+
+        plt.ion()
+
+    def get_target_point(self):
+        """Find a lookahead point along the path (Pure Pursuit)."""
+        if not self.path:
+            return None
+
+        # Find closest point
+        min_dist = float("inf")
+        closest_idx = 0
+        for i, (px, py) in enumerate(self.path):
+            dx = px - self.state.position[0]
+            dy = py - self.state.position[1]
+            dist = dx * dx + dy * dy
+            if dist < min_dist:
+                min_dist = dist
+                closest_idx = i
+
+        # Look ahead
+        for i in range(closest_idx, len(self.path)):
+            dx = self.path[i][0] - self.state.position[0]
+            dy = self.path[i][1] - self.state.position[1]
+            if dx * dx + dy * dy >= self.lookahead_distance**2:
+                return self.path[i]
+
+        return self.path[-1]
+
+    def move_to_next_point(self):
+        """Move mower toward lookahead target using Pure Pursuit."""
+        target = self.get_target_point()
+        if target is None:
+            print("Path complete!")
+            self.state.goal_reached = True
+            return
+
+        dx = target[0] - self.state.position[0]
+        dy = target[1] - self.state.position[1]
+        distance = math.sqrt(dx * dx + dy * dy)
+        target_angle = math.atan2(dy, dx)
+
+        angle_diff = target_angle - self.state.orientation
+        while angle_diff > math.pi:
+            angle_diff -= 2 * math.pi
+        while angle_diff < -math.pi:
+            angle_diff += 2 * math.pi
+
+        dt = 0.1
+
+        if abs(angle_diff) > self.angle_tolerance:
+            angular_vel = self.angular_speed if angle_diff > 0 else -self.angular_speed
+            self.state.orientation += angular_vel * dt
+        else:
+            self.state.position = (
+                self.state.position[0]
+                + self.linear_speed * math.cos(self.state.orientation) * dt,
+                self.state.position[1]
+                + self.linear_speed * math.sin(self.state.orientation) * dt,
+            )
+            self.trajectory.append(self.state.position)
+
+        if distance < self.path_tolerance and target == self.path[-1]:
+            print("Final goal reached!")
+            self.state.goal_reached = True
+
+    def update_visualization(self):
+        """Update visualization."""
+        if self.trajectory:
+            traj_x = [pos[0] for pos in self.trajectory]
+            traj_y = [pos[1] for pos in self.trajectory]
+            self.trajectory_line.set_data(traj_x, traj_y)
+
+        self.current_pos_marker.set_data(
+            [self.state.position[0]], [self.state.position[1]]
+        )
+
+        self.ax.legend()
+        plt.draw()
+        plt.pause(0.01)
+
+    def follow_path(self):
+        """Run simulation."""
+        print("Starting to follow path...")
+
+        try:
+            plt.show()
+            while not self.state.goal_reached:
+                self.move_to_next_point()
+                self.update_visualization()
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            print("Simulation interrupted by user!")
+        except Exception as e:
+            print(f"Error during path following: {e}")
+
+        print("Path following complete!")
+        plt.ioff()
+        plt.show()
+
+
+def parse_command_line_args():
+    """Parse command line arguments."""
+    params = {
+        "svg_file": "N.svg",
+        "scale_factor": 1.0,
+        "linear_speed": 0.2,
+        "angular_speed": 0.5,
+        "path_tolerance": 0.1,
+        "angle_tolerance": 0.1,
+        "samples_per_segment": 20,
+        "lookahead_distance": 0.3,
+    }
+
+    for arg in sys.argv[1:]:
+        if "=" in arg:
+            key, value = arg.split("=", 1)
+            if key in [
+                "scale_factor",
+                "linear_speed",
+                "angular_speed",
+                "path_tolerance",
+                "angle_tolerance",
+                "lookahead_distance",
+            ]:
+                try:
+                    value = float(value)
+                except ValueError:
+                    print(f"Could not convert {key}={value} to float, using default")
+                    continue
+            elif key == "samples_per_segment":
+                try:
+                    value = int(value)
+                except ValueError:
+                    print(f"Could not convert {key}={value} to int, using default")
+                    continue
+            if key in params:
+                params[key] = value
+    return params
+
+
+def main():
+    """Main function to run the controller."""
+    try:
+        args = parse_command_line_args()
+        svg_file = args["svg_file"]
+        scale_factor = args["scale_factor"]
+        linear_speed = args["linear_speed"]
+        angular_speed = args["angular_speed"]
+        path_tolerance = args["path_tolerance"]
+        angle_tolerance = args["angle_tolerance"]
+        samples_per_segment = args["samples_per_segment"]
+        lookahead_distance = args["lookahead_distance"]
+
+        print(
+            f"Using parameters: svg_file={svg_file}, scale_factor={scale_factor}, "
+            f"linear_speed={linear_speed}, angular_speed={angular_speed}, "
+            f"path_tolerance={path_tolerance}, angle_tolerance={angle_tolerance}, "
+            f"samples_per_segment={samples_per_segment}, lookahead_distance={lookahead_distance}"
+        )
+
+        svg_map = SVGMap(svg_file)
+        svg_map.load_svg(samples_per_segment=samples_per_segment)
+        svg_map.scale_path(scale_factor)
+
+        planner = PathPlanner(svg_map)
+        planned_path = planner.plan_path()
+
+        controller = PathController(
+            planned_path,
+            linear_speed,
+            angular_speed,
+            path_tolerance,
+            angle_tolerance,
+            lookahead_distance=lookahead_distance,
+        )
+        controller.follow_path()
+
+    except Exception as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
